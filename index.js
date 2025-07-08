@@ -304,6 +304,603 @@ app.get("/", (req, res) => {
   });
 });
 
+// Database Collections
+let donationsCollection;
+let blogsCollection;
+let fundingCollection;
+
+// Initialize additional collections
+async function initializeCollections() {
+  donationsCollection = db.collection("donations");
+  blogsCollection = db.collection("blogs");
+  fundingCollection = db.collection("funding");
+}
+
+// Call after database connection
+connectToDatabase().then(() => {
+  initializeCollections();
+});
+
+// Authorization middleware for admin-only routes
+const requireAdmin = (req, res, next) => {
+  if (req.user.role !== 'admin') {
+    return res.status(403).json({ message: 'Admin access required' });
+  }
+  next();
+};
+
+// Authorization middleware for admin or volunteer
+const requireAdminOrVolunteer = (req, res, next) => {
+  if (req.user.role !== 'admin' && req.user.role !== 'volunteer') {
+    return res.status(403).json({ message: 'Admin or volunteer access required' });
+  }
+  next();
+};
+
+// ===== DONATION REQUEST ROUTES =====
+
+// Get all donation requests (with pagination and filtering)
+app.get("/donations", authenticateToken, async (req, res) => {
+  try {
+    const { page = 1, limit = 10, status } = req.query;
+    const pageNum = parseInt(page);
+    const limitNum = parseInt(limit);
+    const skip = (pageNum - 1) * limitNum;
+
+    let query = {};
+    if (status) {
+      query.donationStatus = status;
+    }
+
+    const total = await donationsCollection.countDocuments(query);
+    const requests = await donationsCollection
+      .find(query)
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limitNum)
+      .toArray();
+
+    res.json({
+      requests,
+      total,
+      page: pageNum,
+      totalPages: Math.ceil(total / limitNum)
+    });
+  } catch (error) {
+    console.error("Get donations error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// Get my donation requests (for logged-in user)
+app.get("/donations/my-requests", authenticateToken, async (req, res) => {
+  try {
+    const { page = 1, limit = 10, status } = req.query;
+    const pageNum = parseInt(page);
+    const limitNum = parseInt(limit);
+    const skip = (pageNum - 1) * limitNum;
+
+    let query = { requesterId: new ObjectId(req.user.userId) };
+    if (status) {
+      query.donationStatus = status;
+    }
+
+    const total = await donationsCollection.countDocuments(query);
+    const requests = await donationsCollection
+      .find(query)
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limitNum)
+      .toArray();
+
+    res.json({
+      requests,
+      total,
+      page: pageNum,
+      totalPages: Math.ceil(total / limitNum)
+    });
+  } catch (error) {
+    console.error("Get my donations error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// Get recent donation requests (for dashboard)
+app.get("/donations/recent", authenticateToken, async (req, res) => {
+  try {
+    const { limit = 3 } = req.query;
+    const limitNum = parseInt(limit);
+
+    const requests = await donationsCollection
+      .find({ requesterId: new ObjectId(req.user.userId) })
+      .sort({ createdAt: -1 })
+      .limit(limitNum)
+      .toArray();
+
+    res.json(requests);
+  } catch (error) {
+    console.error("Get recent donations error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// Get single donation request by ID
+app.get("/donations/:id", authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({ message: "Invalid request ID" });
+    }
+
+    const request = await donationsCollection.findOne({ _id: new ObjectId(id) });
+
+    if (!request) {
+      return res.status(404).json({ message: "Donation request not found" });
+    }
+
+    res.json({ request });
+  } catch (error) {
+    console.error("Get donation error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// Create new donation request
+app.post("/donations", authenticateToken, async (req, res) => {
+  try {
+    // Check if user is blocked
+    const user = await usersCollection.findOne({ _id: new ObjectId(req.user.userId) });
+    if (user.status === "blocked") {
+      return res.status(403).json({ message: "Blocked users cannot create donation requests" });
+    }
+
+    const {
+      requesterName,
+      requesterEmail,
+      recipientName,
+      recipientDistrict,
+      recipientUpazila,
+      hospitalName,
+      fullAddress,
+      bloodGroup,
+      donationDate,
+      donationTime,
+      requestMessage
+    } = req.body;
+
+    // Validate required fields
+    if (!recipientName || !recipientDistrict || !recipientUpazila || !hospitalName || !fullAddress || !bloodGroup || !donationDate || !donationTime || !requestMessage) {
+      return res.status(400).json({ message: "All required fields must be provided" });
+    }
+
+    const newRequest = {
+      requesterId: new ObjectId(req.user.userId),
+      requesterName: requesterName || user.name,
+      requesterEmail: requesterEmail || user.email,
+      recipientName,
+      recipientDistrict,
+      recipientUpazila,
+      hospitalName,
+      fullAddress,
+      bloodGroup,
+      donationDate: new Date(donationDate),
+      donationTime,
+      requestMessage,
+      donationStatus: "pending",
+      donorInfo: null,
+      createdAt: new Date(),
+      updatedAt: new Date()
+    };
+
+    const result = await donationsCollection.insertOne(newRequest);
+
+    res.status(201).json({
+      message: "Donation request created successfully",
+      request: { ...newRequest, _id: result.insertedId }
+    });
+  } catch (error) {
+    console.error("Create donation error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// Update donation request
+app.put("/donations/:id", authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({ message: "Invalid request ID" });
+    }
+
+    // Check if request exists and user owns it (or is admin)
+    const existingRequest = await donationsCollection.findOne({ _id: new ObjectId(id) });
+    if (!existingRequest) {
+      return res.status(404).json({ message: "Donation request not found" });
+    }
+
+    if (req.user.role !== 'admin' && existingRequest.requesterId.toString() !== req.user.userId) {
+      return res.status(403).json({ message: "You can only update your own requests" });
+    }
+
+    const {
+      recipientName,
+      recipientDistrict,
+      recipientUpazila,
+      hospitalName,
+      fullAddress,
+      bloodGroup,
+      donationDate,
+      donationTime,
+      requestMessage
+    } = req.body;
+
+    const updateData = {
+      updatedAt: new Date()
+    };
+
+    // Only update provided fields
+    if (recipientName) updateData.recipientName = recipientName;
+    if (recipientDistrict) updateData.recipientDistrict = recipientDistrict;
+    if (recipientUpazila) updateData.recipientUpazila = recipientUpazila;
+    if (hospitalName) updateData.hospitalName = hospitalName;
+    if (fullAddress) updateData.fullAddress = fullAddress;
+    if (bloodGroup) updateData.bloodGroup = bloodGroup;
+    if (donationDate) updateData.donationDate = new Date(donationDate);
+    if (donationTime) updateData.donationTime = donationTime;
+    if (requestMessage) updateData.requestMessage = requestMessage;
+
+    await donationsCollection.updateOne(
+      { _id: new ObjectId(id) },
+      { $set: updateData }
+    );
+
+    // Get updated request
+    const updatedRequest = await donationsCollection.findOne({ _id: new ObjectId(id) });
+
+    res.json({
+      message: "Donation request updated successfully",
+      request: updatedRequest
+    });
+  } catch (error) {
+    console.error("Update donation error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// Update donation status
+app.patch("/donations/:id/status", authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { status } = req.body;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({ message: "Invalid request ID" });
+    }
+
+    if (!["pending", "inprogress", "done", "canceled"].includes(status)) {
+      return res.status(400).json({ message: "Invalid status" });
+    }
+
+    // Check if request exists
+    const existingRequest = await donationsCollection.findOne({ _id: new ObjectId(id) });
+    if (!existingRequest) {
+      return res.status(404).json({ message: "Donation request not found" });
+    }
+
+    // Check permissions
+    if (req.user.role !== 'admin' && req.user.role !== 'volunteer' && existingRequest.requesterId.toString() !== req.user.userId) {
+      return res.status(403).json({ message: "Insufficient permissions" });
+    }
+
+    await donationsCollection.updateOne(
+      { _id: new ObjectId(id) },
+      { 
+        $set: { 
+          donationStatus: status,
+          updatedAt: new Date()
+        }
+      }
+    );
+
+    res.json({ message: "Status updated successfully" });
+  } catch (error) {
+    console.error("Update status error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// Confirm donation (when someone volunteers to donate)
+app.post("/donations/:id/confirm", authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { donorName, donorEmail } = req.body;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({ message: "Invalid request ID" });
+    }
+
+    const existingRequest = await donationsCollection.findOne({ _id: new ObjectId(id) });
+    if (!existingRequest) {
+      return res.status(404).json({ message: "Donation request not found" });
+    }
+
+    if (existingRequest.donationStatus !== "pending") {
+      return res.status(400).json({ message: "Request is not available for confirmation" });
+    }
+
+    // Get donor info from user data
+    const donor = await usersCollection.findOne({ _id: new ObjectId(req.user.userId) });
+
+    await donationsCollection.updateOne(
+      { _id: new ObjectId(id) },
+      { 
+        $set: { 
+          donationStatus: "inprogress",
+          donorInfo: {
+            donorId: new ObjectId(req.user.userId),
+            name: donorName || donor.name,
+            email: donorEmail || donor.email
+          },
+          updatedAt: new Date()
+        }
+      }
+    );
+
+    res.json({ message: "Donation confirmed successfully" });
+  } catch (error) {
+    console.error("Confirm donation error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// Delete donation request
+app.delete("/donations/:id", authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({ message: "Invalid request ID" });
+    }
+
+    // Check if request exists and user owns it (or is admin)
+    const existingRequest = await donationsCollection.findOne({ _id: new ObjectId(id) });
+    if (!existingRequest) {
+      return res.status(404).json({ message: "Donation request not found" });
+    }
+
+    if (req.user.role !== 'admin' && existingRequest.requesterId.toString() !== req.user.userId) {
+      return res.status(403).json({ message: "You can only delete your own requests" });
+    }
+
+    await donationsCollection.deleteOne({ _id: new ObjectId(id) });
+
+    res.json({ message: "Donation request deleted successfully" });
+  } catch (error) {
+    console.error("Delete donation error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// Get donation statistics
+app.get("/donations/stats", authenticateToken, requireAdminOrVolunteer, async (req, res) => {
+  try {
+    const totalRequests = await donationsCollection.countDocuments();
+    const pendingRequests = await donationsCollection.countDocuments({ donationStatus: "pending" });
+    const completedRequests = await donationsCollection.countDocuments({ donationStatus: "done" });
+    const inProgressRequests = await donationsCollection.countDocuments({ donationStatus: "inprogress" });
+
+    res.json({
+      totalRequests,
+      pendingRequests,
+      completedRequests,
+      inProgressRequests
+    });
+  } catch (error) {
+    console.error("Get stats error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// ===== ADMIN ROUTES =====
+
+// Get all users (admin only)
+app.get("/admin/users", authenticateToken, requireAdmin, async (req, res) => {
+  try {
+    const { page = 1, limit = 10, status } = req.query;
+    const pageNum = parseInt(page);
+    const limitNum = parseInt(limit);
+    const skip = (pageNum - 1) * limitNum;
+
+    let query = {};
+    if (status) {
+      query.status = status;
+    }
+
+    const total = await usersCollection.countDocuments(query);
+    const users = await usersCollection
+      .find(query, { projection: { password: 0 } })
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limitNum)
+      .toArray();
+
+    res.json({
+      users,
+      total,
+      page: pageNum,
+      totalPages: Math.ceil(total / limitNum)
+    });
+  } catch (error) {
+    console.error("Get users error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// Update user status (admin only)
+app.patch("/admin/users/:id/status", authenticateToken, requireAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { status } = req.body;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({ message: "Invalid user ID" });
+    }
+
+    if (!["active", "blocked"].includes(status)) {
+      return res.status(400).json({ message: "Invalid status" });
+    }
+
+    await usersCollection.updateOne(
+      { _id: new ObjectId(id) },
+      { $set: { status, updatedAt: new Date() } }
+    );
+
+    res.json({ message: "User status updated successfully" });
+  } catch (error) {
+    console.error("Update user status error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// Update user role (admin only)
+app.patch("/admin/users/:id/role", authenticateToken, requireAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { role } = req.body;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({ message: "Invalid user ID" });
+    }
+
+    if (!["donor", "volunteer", "admin"].includes(role)) {
+      return res.status(400).json({ message: "Invalid role" });
+    }
+
+    await usersCollection.updateOne(
+      { _id: new ObjectId(id) },
+      { $set: { role, updatedAt: new Date() } }
+    );
+
+    res.json({ message: "User role updated successfully" });
+  } catch (error) {
+    console.error("Update user role error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// Get dashboard stats (admin/volunteer)
+app.get("/admin/dashboard/stats", authenticateToken, requireAdminOrVolunteer, async (req, res) => {
+  try {
+    const totalUsers = await usersCollection.countDocuments({ role: "donor" });
+    const totalRequests = await donationsCollection.countDocuments();
+    const totalFunding = await fundingCollection.aggregate([
+      { $group: { _id: null, total: { $sum: "$amount" } } }
+    ]).toArray();
+
+    const fundingAmount = totalFunding.length > 0 ? totalFunding[0].total : 0;
+
+    res.json({
+      totalUsers,
+      totalRequests,
+      totalFunding: fundingAmount
+    });
+  } catch (error) {
+    console.error("Get dashboard stats error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// ===== BASIC PUBLIC ROUTES =====
+
+// Get published blogs (public)
+app.get("/public/blogs", async (req, res) => {
+  try {
+    const { page = 1, limit = 10 } = req.query;
+    const pageNum = parseInt(page);
+    const limitNum = parseInt(limit);
+    const skip = (pageNum - 1) * limitNum;
+
+    const total = await blogsCollection.countDocuments({ status: "published" });
+    const blogs = await blogsCollection
+      .find({ status: "published" })
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limitNum)
+      .toArray();
+
+    res.json({
+      blogs,
+      total,
+      page: pageNum,
+      totalPages: Math.ceil(total / limitNum)
+    });
+  } catch (error) {
+    console.error("Get blogs error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// Get pending donation requests (public)
+app.get("/public/donation-requests", async (req, res) => {
+  try {
+    const { page = 1, limit = 10 } = req.query;
+    const pageNum = parseInt(page);
+    const limitNum = parseInt(limit);
+    const skip = (pageNum - 1) * limitNum;
+
+    const total = await donationsCollection.countDocuments({ donationStatus: "pending" });
+    const requests = await donationsCollection
+      .find(
+        { donationStatus: "pending" },
+        { projection: { requestMessage: 0 } } // Exclude sensitive info
+      )
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limitNum)
+      .toArray();
+
+    res.json({
+      requests,
+      total,
+      page: pageNum,
+      totalPages: Math.ceil(total / limitNum)
+    });
+  } catch (error) {
+    console.error("Get public requests error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// Search donors (public)
+app.get("/public/search-donors", async (req, res) => {
+  try {
+    const { bloodGroup, district, upazila } = req.query;
+
+    let query = { 
+      role: "donor", 
+      status: "active" 
+    };
+
+    if (bloodGroup) query.bloodGroup = bloodGroup;
+    if (district) query.district = district;
+    if (upazila) query.upazila = upazila;
+
+    const donors = await usersCollection
+      .find(
+        query,
+        { projection: { name: 1, bloodGroup: 1, district: 1, upazila: 1, avatar: 1 } }
+      )
+      .toArray();
+
+    res.json({ donors });
+  } catch (error) {
+    console.error("Search donors error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
 // Start server
 const server = app.listen(PORT || 8000, () => {
   console.log(`Blood Donation App server is running on http://localhost:${PORT || 8000}`);
