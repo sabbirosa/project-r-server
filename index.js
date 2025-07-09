@@ -299,8 +299,7 @@ app.get("/auth/verify", authenticateToken, (req, res) => {
 // Basic route
 app.get("/", (req, res) => {
   res.json({ 
-    message: "Blood Donation App API is running!",
-    version: "1.0.0"
+    message: "Project R App API is running!",
   });
 });
 
@@ -808,6 +807,308 @@ app.get("/admin/dashboard/stats", authenticateToken, requireAdminOrVolunteer, as
     });
   } catch (error) {
     console.error("Get dashboard stats error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// ===== BLOG MANAGEMENT ROUTES (ADMIN) =====
+
+// Get all blogs with filtering (admin/volunteer)
+app.get("/admin/blogs", authenticateToken, requireAdminOrVolunteer, async (req, res) => {
+  try {
+    const { page = 1, limit = 10, status } = req.query;
+    const pageNum = parseInt(page);
+    const limitNum = parseInt(limit);
+    const skip = (pageNum - 1) * limitNum;
+
+    let query = {};
+    if (status && ["draft", "published"].includes(status)) {
+      query.status = status;
+    }
+
+    const total = await blogsCollection.countDocuments(query);
+    const blogs = await blogsCollection
+      .find(query)
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limitNum)
+      .toArray();
+
+    res.json({
+      blogs,
+      total,
+      page: pageNum,
+      totalPages: Math.ceil(total / limitNum)
+    });
+  } catch (error) {
+    console.error("Get admin blogs error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// Create new blog (admin/volunteer)
+app.post("/admin/blogs", authenticateToken, requireAdminOrVolunteer, async (req, res) => {
+  try {
+    const { title, thumbnail, content } = req.body;
+
+    // Validate required fields
+    if (!title || !content) {
+      return res.status(400).json({ 
+        message: "Title and content are required" 
+      });
+    }
+
+    const newBlog = {
+      title,
+      thumbnail: thumbnail || "",
+      content,
+      status: "draft", // Default status
+      authorId: new ObjectId(req.user.userId),
+      authorName: req.user.email, // Will be populated from user data
+      createdAt: new Date(),
+      updatedAt: new Date()
+    };
+
+    // Get author name from user collection
+    const author = await usersCollection.findOne(
+      { _id: new ObjectId(req.user.userId) },
+      { projection: { name: 1 } }
+    );
+    if (author) {
+      newBlog.authorName = author.name;
+    }
+
+    const result = await blogsCollection.insertOne(newBlog);
+
+    res.status(201).json({
+      message: "Blog created successfully",
+      blog: { ...newBlog, _id: result.insertedId }
+    });
+  } catch (error) {
+    console.error("Create blog error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// Update blog (admin/volunteer)
+app.put("/admin/blogs/:id", authenticateToken, requireAdminOrVolunteer, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { title, thumbnail, content } = req.body;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({ message: "Invalid blog ID" });
+    }
+
+    // Validate required fields
+    if (!title || !content) {
+      return res.status(400).json({ 
+        message: "Title and content are required" 
+      });
+    }
+
+    const updateData = {
+      title,
+      thumbnail: thumbnail || "",
+      content,
+      updatedAt: new Date()
+    };
+
+    const result = await blogsCollection.updateOne(
+      { _id: new ObjectId(id) },
+      { $set: updateData }
+    );
+
+    if (result.matchedCount === 0) {
+      return res.status(404).json({ message: "Blog not found" });
+    }
+
+    res.json({ message: "Blog updated successfully" });
+  } catch (error) {
+    console.error("Update blog error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// Update blog status - publish/unpublish (admin only)
+app.patch("/admin/blogs/:id/status", authenticateToken, requireAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { status } = req.body;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({ message: "Invalid blog ID" });
+    }
+
+    if (!["draft", "published"].includes(status)) {
+      return res.status(400).json({ message: "Invalid status. Must be 'draft' or 'published'" });
+    }
+
+    const result = await blogsCollection.updateOne(
+      { _id: new ObjectId(id) },
+      { $set: { status, updatedAt: new Date() } }
+    );
+
+    if (result.matchedCount === 0) {
+      return res.status(404).json({ message: "Blog not found" });
+    }
+
+    const action = status === "published" ? "published" : "unpublished";
+    res.json({ message: `Blog ${action} successfully` });
+  } catch (error) {
+    console.error("Update blog status error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// Delete blog (admin only)
+app.delete("/admin/blogs/:id", authenticateToken, requireAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({ message: "Invalid blog ID" });
+    }
+
+    const result = await blogsCollection.deleteOne({ _id: new ObjectId(id) });
+
+    if (result.deletedCount === 0) {
+      return res.status(404).json({ message: "Blog not found" });
+    }
+
+    res.json({ message: "Blog deleted successfully" });
+  } catch (error) {
+    console.error("Delete blog error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// Get single blog by ID (admin/volunteer)
+app.get("/admin/blogs/:id", authenticateToken, requireAdminOrVolunteer, async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({ message: "Invalid blog ID" });
+    }
+
+    const blog = await blogsCollection.findOne({ _id: new ObjectId(id) });
+
+    if (!blog) {
+      return res.status(404).json({ message: "Blog not found" });
+    }
+
+    res.json({ blog });
+  } catch (error) {
+    console.error("Get blog error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// ===== FUNDING ROUTES =====
+
+// Get all funding records (admin/volunteer)
+app.get("/admin/funding", authenticateToken, requireAdminOrVolunteer, async (req, res) => {
+  try {
+    const { page = 1, limit = 10 } = req.query;
+    const pageNum = parseInt(page);
+    const limitNum = parseInt(limit);
+    const skip = (pageNum - 1) * limitNum;
+
+    const total = await fundingCollection.countDocuments();
+    const funding = await fundingCollection
+      .find({})
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limitNum)
+      .toArray();
+
+    res.json({
+      funding,
+      total,
+      page: pageNum,
+      totalPages: Math.ceil(total / limitNum)
+    });
+  } catch (error) {
+    console.error("Get funding error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// Create funding record (authenticated users)
+app.post("/funding", authenticateToken, async (req, res) => {
+  try {
+    const { amount, paymentMethod = "stripe", transactionId } = req.body;
+
+    // Validate required fields
+    if (!amount || amount <= 0) {
+      return res.status(400).json({ 
+        message: "Valid amount is required" 
+      });
+    }
+
+    // Get user details
+    const user = await usersCollection.findOne(
+      { _id: new ObjectId(req.user.userId) },
+      { projection: { name: 1, email: 1 } }
+    );
+
+    if (!user) {
+      return res.status(404).json({ message: "User not found" });
+    }
+
+    const newFunding = {
+      userId: new ObjectId(req.user.userId),
+      userName: user.name,
+      userEmail: user.email,
+      amount: parseFloat(amount),
+      paymentMethod,
+      transactionId: transactionId || `tx_${Date.now()}`,
+      status: "completed", // For now, assuming all payments are completed
+      createdAt: new Date(),
+      updatedAt: new Date()
+    };
+
+    const result = await fundingCollection.insertOne(newFunding);
+
+    res.status(201).json({
+      message: "Funding record created successfully",
+      funding: { ...newFunding, _id: result.insertedId }
+    });
+  } catch (error) {
+    console.error("Create funding error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// Get funding statistics (admin/volunteer)
+app.get("/funding/stats", authenticateToken, requireAdminOrVolunteer, async (req, res) => {
+  try {
+    const totalFunding = await fundingCollection.aggregate([
+      { $group: { _id: null, total: { $sum: "$amount" }, count: { $sum: 1 } } }
+    ]).toArray();
+
+    const stats = totalFunding.length > 0 ? {
+      totalAmount: totalFunding[0].total,
+      totalRecords: totalFunding[0].count
+    } : {
+      totalAmount: 0,
+      totalRecords: 0
+    };
+
+    // Get recent funding records
+    const recentFunding = await fundingCollection
+      .find({})
+      .sort({ createdAt: -1 })
+      .limit(5)
+      .toArray();
+
+    res.json({
+      stats,
+      recentFunding
+    });
+  } catch (error) {
+    console.error("Get funding stats error:", error);
     res.status(500).json({ message: "Internal server error" });
   }
 });

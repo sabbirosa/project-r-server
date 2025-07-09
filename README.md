@@ -73,6 +73,19 @@ npm start
 - `PATCH /admin/users/:id/role` - Update user role (admin only)
 - `GET /admin/dashboard/stats` - Get dashboard statistics (admin/volunteer)
 
+### Blog Management Routes (Admin/Volunteer)
+- `GET /admin/blogs` - Get all blogs with filtering by status (admin/volunteer)
+- `GET /admin/blogs/:id` - Get single blog by ID (admin/volunteer)
+- `POST /admin/blogs` - Create new blog (admin/volunteer)
+- `PUT /admin/blogs/:id` - Update/edit blog (admin/volunteer)
+- `PATCH /admin/blogs/:id/status` - Publish/unpublish blog (admin only)
+- `DELETE /admin/blogs/:id` - Delete blog (admin only)
+
+### Funding Routes
+- `GET /admin/funding` - Get all funding records with pagination (admin/volunteer)
+- `POST /funding` - Create funding record (authenticated users)
+- `GET /funding/stats` - Get funding statistics and recent records (admin/volunteer)
+
 ### Public Routes
 - `GET /public/blogs` - Get published blogs
 - `GET /public/donation-requests` - Get pending donation requests
@@ -125,14 +138,48 @@ npm start
 }
 ```
 
+### Blogs Collection
+```javascript
+{
+  _id: ObjectId,
+  title: String,
+  thumbnail: String,
+  content: String,
+  status: String, // "draft", "published"
+  authorId: ObjectId,
+  authorName: String,
+  createdAt: Date,
+  updatedAt: Date
+}
+```
+
+### Funding Collection
+```javascript
+{
+  _id: ObjectId,
+  userId: ObjectId,
+  userName: String,
+  userEmail: String,
+  amount: Number,
+  paymentMethod: String, // "stripe", etc.
+  transactionId: String,
+  status: String, // "completed", "pending", "failed"
+  createdAt: Date,
+  updatedAt: Date
+}
+```
+
 ## Features
 
 - **JWT Authentication** with role-based access control
 - **User Management** (registration, login, profile updates)
 - **Donation Request Management** (CRUD operations)
 - **Status Tracking** (pending, inprogress, done, canceled)
-- **Admin Dashboard** with user management
-- **Pagination** and filtering support
+- **Admin Dashboard** with user management and statistics
+- **Blog Management** (create, edit, publish/unpublish, delete blogs)
+- **Content Management** with draft/published status control
+- **Funding System** with payment tracking and statistics
+- **Pagination** and filtering support on all major endpoints
 - **Input Validation** and error handling
 - **Security Features** (password hashing, blocked user restrictions)
 
