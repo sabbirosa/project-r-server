@@ -370,10 +370,72 @@ const requireActiveUser = async (req, res, next) => {
   }
 };
 
+// Middleware to check donation ownership (user owns the donation or is admin)
+const requireDonationOwnership = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({ message: "Invalid request ID" });
+    }
+
+    const existingRequest = await donationsCollection.findOne({ _id: new ObjectId(id) });
+    if (!existingRequest) {
+      return res.status(404).json({ message: "Donation request not found" });
+    }
+
+    // Admin can access any donation, users can only access their own
+    if (req.user.role !== 'admin' && existingRequest.requesterId.toString() !== req.user.userId) {
+      return res.status(403).json({ message: "You can only access your own requests" });
+    }
+
+    req.donationRequest = existingRequest; // Attach donation to request for future use
+    next();
+  } catch (error) {
+    console.error('Donation ownership check error:', error);
+    res.status(500).json({ message: 'Internal server error' });
+  }
+};
+
+// Middleware to check donation access for status updates (admin, volunteer, or owner)
+const requireDonationAccess = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({ message: "Invalid request ID" });
+    }
+
+    const existingRequest = await donationsCollection.findOne({ _id: new ObjectId(id) });
+    if (!existingRequest) {
+      return res.status(404).json({ message: "Donation request not found" });
+    }
+
+    // Admin, volunteer, or owner can access
+    if (req.user.role !== 'admin' && req.user.role !== 'volunteer' && existingRequest.requesterId.toString() !== req.user.userId) {
+      return res.status(403).json({ message: "Insufficient permissions to access this request" });
+    }
+
+    req.donationRequest = existingRequest; // Attach donation to request for future use
+    next();
+  } catch (error) {
+    console.error('Donation access check error:', error);
+    res.status(500).json({ message: 'Internal server error' });
+  }
+};
+
+// Middleware to prevent volunteers from editing donation details (they can only update status)
+const preventVolunteerEditing = (req, res, next) => {
+  if (req.user.role === 'volunteer') {
+    return res.status(403).json({ message: "Volunteers can only update donation status, not details" });
+  }
+  next();
+};
+
 // ===== DONATION REQUEST ROUTES =====
 
 // Get all donation requests (with pagination and filtering)
-app.get("/donations", authenticateToken, async (req, res) => {
+app.get("/donations", authenticateToken, requireAdminOrVolunteer, async (req, res) => {
   try {
     const { page = 1, limit = 10, status } = req.query;
     const pageNum = parseInt(page);
@@ -458,7 +520,7 @@ app.get("/donations/recent", authenticateToken, async (req, res) => {
 });
 
 // Get single donation request by ID
-app.get("/donations/:id", authenticateToken, async (req, res) => {
+app.get("/donations/:id", authenticateToken, requireDonationAccess, async (req, res) => {
   try {
     const { id } = req.params;
 
@@ -466,13 +528,8 @@ app.get("/donations/:id", authenticateToken, async (req, res) => {
       return res.status(400).json({ message: "Invalid request ID" });
     }
 
-    const request = await donationsCollection.findOne({ _id: new ObjectId(id) });
-
-    if (!request) {
-      return res.status(404).json({ message: "Donation request not found" });
-    }
-
-    res.json({ request });
+    // The donation request is available as req.donationRequest from middleware
+    res.json({ request: req.donationRequest });
   } catch (error) {
     console.error("Get donation error:", error);
     res.status(500).json({ message: "Internal server error" });
@@ -536,22 +593,12 @@ app.post("/donations", authenticateToken, requireActiveUser, async (req, res) =>
 });
 
 // Update donation request
-app.put("/donations/:id", authenticateToken, async (req, res) => {
+app.put("/donations/:id", authenticateToken, requireDonationOwnership, async (req, res) => {
   try {
     const { id } = req.params;
 
     if (!ObjectId.isValid(id)) {
       return res.status(400).json({ message: "Invalid request ID" });
-    }
-
-    // Check if request exists and user owns it (or is admin)
-    const existingRequest = await donationsCollection.findOne({ _id: new ObjectId(id) });
-    if (!existingRequest) {
-      return res.status(404).json({ message: "Donation request not found" });
-    }
-
-    if (req.user.role !== 'admin' && existingRequest.requesterId.toString() !== req.user.userId) {
-      return res.status(403).json({ message: "You can only update your own requests" });
     }
 
     const {
@@ -600,7 +647,7 @@ app.put("/donations/:id", authenticateToken, async (req, res) => {
 });
 
 // Update donation status
-app.patch("/donations/:id/status", authenticateToken, async (req, res) => {
+app.patch("/donations/:id/status", authenticateToken, requireDonationAccess, async (req, res) => {
   try {
     const { id } = req.params;
     const { status } = req.body;
@@ -613,16 +660,8 @@ app.patch("/donations/:id/status", authenticateToken, async (req, res) => {
       return res.status(400).json({ message: "Invalid status" });
     }
 
-    // Check if request exists
-    const existingRequest = await donationsCollection.findOne({ _id: new ObjectId(id) });
-    if (!existingRequest) {
-      return res.status(404).json({ message: "Donation request not found" });
-    }
-
-    // Check permissions
-    if (req.user.role !== 'admin' && req.user.role !== 'volunteer' && existingRequest.requesterId.toString() !== req.user.userId) {
-      return res.status(403).json({ message: "Insufficient permissions" });
-    }
+    // Authorization check is now handled by requireDonationAccess middleware
+    // The donation request is available as req.donationRequest
 
     await donationsCollection.updateOne(
       { _id: new ObjectId(id) },
@@ -686,7 +725,7 @@ app.post("/donations/:id/confirm", authenticateToken, requireActiveUser, async (
 });
 
 // Delete donation request
-app.delete("/donations/:id", authenticateToken, async (req, res) => {
+app.delete("/donations/:id", authenticateToken, requireDonationOwnership, async (req, res) => {
   try {
     const { id } = req.params;
 
@@ -694,15 +733,8 @@ app.delete("/donations/:id", authenticateToken, async (req, res) => {
       return res.status(400).json({ message: "Invalid request ID" });
     }
 
-    // Check if request exists and user owns it (or is admin)
-    const existingRequest = await donationsCollection.findOne({ _id: new ObjectId(id) });
-    if (!existingRequest) {
-      return res.status(404).json({ message: "Donation request not found" });
-    }
-
-    if (req.user.role !== 'admin' && existingRequest.requesterId.toString() !== req.user.userId) {
-      return res.status(403).json({ message: "You can only delete your own requests" });
-    }
+    // Authorization check is now handled by requireDonationOwnership middleware
+    // The donation request is available as req.donationRequest
 
     await donationsCollection.deleteOne({ _id: new ObjectId(id) });
 
@@ -1297,8 +1329,8 @@ app.post("/funding/create-payment-intent", authenticateToken, requireActiveUser,
   }
 });
 
-// Get funding statistics (for all authenticated users)
-app.get("/funding/stats", authenticateToken, async (req, res) => {
+// Get funding statistics (admin/volunteer only)
+app.get("/funding/stats", authenticateToken, requireAdminOrVolunteer, async (req, res) => {
   try {
     // Calculate total funding amount
     const totalAmountResult = await fundingCollection.aggregate([
@@ -1352,8 +1384,8 @@ app.get("/funding/stats", authenticateToken, async (req, res) => {
   }
 });
 
-// Get funding records (for all authenticated users)
-app.get("/funding", authenticateToken, async (req, res) => {
+// Get funding records (admin/volunteer only)
+app.get("/funding", authenticateToken, requireAdminOrVolunteer, async (req, res) => {
   try {
     const { page = 1, limit = 10 } = req.query;
     const pageNum = parseInt(page);
