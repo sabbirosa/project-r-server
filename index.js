@@ -1953,12 +1953,12 @@ app.get("/public/donation-requests/:id", async (req, res) => {
     }
 
     const request = await donationsCollection.findOne(
-      { _id: new ObjectId(id), donationStatus: "pending" },
-      { projection: { requestMessage: 1, recipientName: 1, recipientDistrict: 1, recipientUpazila: 1, hospitalName: 1, fullAddress: 1, bloodGroup: 1, donationDate: 1, donationTime: 1, createdAt: 1 } }
+      { _id: new ObjectId(id) },
+      { projection: { requestMessage: 1, recipientName: 1, recipientDistrict: 1, recipientUpazila: 1, hospitalName: 1, fullAddress: 1, bloodGroup: 1, donationDate: 1, donationTime: 1, donationStatus: 1, donorInfo: 1, requesterId: 1, createdAt: 1 } }
     );
 
     if (!request) {
-      return res.status(404).json({ message: "Donation request not found or no longer available" });
+      return res.status(404).json({ message: "Donation request not found" });
     }
 
     res.json({ request });
