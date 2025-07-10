@@ -326,9 +326,20 @@ connectToDatabase().then(() => {
 });
 
 // Authorization middleware for admin-only routes
-const requireAdmin = (req, res, next) => {
+const verifyAdmin = (req, res, next) => {
   if (req.user.role !== 'admin') {
     return res.status(403).json({ message: 'Admin access required' });
+  }
+  next();
+};
+
+// Legacy alias for backward compatibility
+const requireAdmin = verifyAdmin;
+
+// Authorization middleware for volunteer-only routes
+const verifyVolunteer = (req, res, next) => {
+  if (req.user.role !== 'volunteer') {
+    return res.status(403).json({ message: 'Volunteer access required' });
   }
   next();
 };
@@ -339,6 +350,24 @@ const requireAdminOrVolunteer = (req, res, next) => {
     return res.status(403).json({ message: 'Admin or volunteer access required' });
   }
   next();
+};
+
+// Middleware to check if user is active (not blocked)
+const requireActiveUser = async (req, res, next) => {
+  try {
+    const user = await usersCollection.findOne({ _id: new ObjectId(req.user.userId) });
+    if (!user) {
+      return res.status(404).json({ message: 'User not found' });
+    }
+    if (user.status === 'blocked') {
+      return res.status(403).json({ message: 'Your account has been blocked. Please contact administrator.' });
+    }
+    req.userDoc = user; // Attach user document to request for future use
+    next();
+  } catch (error) {
+    console.error('Active user check error:', error);
+    res.status(500).json({ message: 'Internal server error' });
+  }
 };
 
 // ===== DONATION REQUEST ROUTES =====
@@ -451,13 +480,10 @@ app.get("/donations/:id", authenticateToken, async (req, res) => {
 });
 
 // Create new donation request
-app.post("/donations", authenticateToken, async (req, res) => {
+app.post("/donations", authenticateToken, requireActiveUser, async (req, res) => {
   try {
-    // Check if user is blocked
-    const user = await usersCollection.findOne({ _id: new ObjectId(req.user.userId) });
-    if (user.status === "blocked") {
-      return res.status(403).json({ message: "Blocked users cannot create donation requests" });
-    }
+    // User is already verified as active by requireActiveUser middleware
+    const user = req.userDoc;
 
     const {
       requesterName,
@@ -616,7 +642,7 @@ app.patch("/donations/:id/status", authenticateToken, async (req, res) => {
 });
 
 // Confirm donation (when someone volunteers to donate)
-app.post("/donations/:id/confirm", authenticateToken, async (req, res) => {
+app.post("/donations/:id/confirm", authenticateToken, requireActiveUser, async (req, res) => {
   try {
     const { id } = req.params;
     const { donorName, donorEmail } = req.body;
@@ -634,8 +660,8 @@ app.post("/donations/:id/confirm", authenticateToken, async (req, res) => {
       return res.status(400).json({ message: "Request is not available for confirmation" });
     }
 
-    // Get donor info from user data
-    const donor = await usersCollection.findOne({ _id: new ObjectId(req.user.userId) });
+    // Get donor info from already fetched user data  
+    const donor = req.userDoc;
 
     await donationsCollection.updateOne(
       { _id: new ObjectId(id) },
@@ -916,7 +942,7 @@ app.get("/admin/blogs", authenticateToken, requireAdminOrVolunteer, async (req, 
 });
 
 // Create new blog (admin/volunteer)
-app.post("/admin/blogs", authenticateToken, requireAdminOrVolunteer, async (req, res) => {
+app.post("/admin/blogs", authenticateToken, requireActiveUser, requireAdminOrVolunteer, async (req, res) => {
   try {
     const { title, thumbnail, content } = req.body;
 
@@ -960,7 +986,7 @@ app.post("/admin/blogs", authenticateToken, requireAdminOrVolunteer, async (req,
 });
 
 // Update blog (admin/volunteer)
-app.put("/admin/blogs/:id", authenticateToken, requireAdminOrVolunteer, async (req, res) => {
+app.put("/admin/blogs/:id", authenticateToken, requireActiveUser, requireAdminOrVolunteer, async (req, res) => {
   try {
     const { id } = req.params;
     const { title, thumbnail, content } = req.body;
@@ -1105,7 +1131,7 @@ app.get("/admin/funding", authenticateToken, requireAdminOrVolunteer, async (req
 });
 
 // Create funding record (authenticated users)
-app.post("/funding", authenticateToken, async (req, res) => {
+app.post("/funding", authenticateToken, requireActiveUser, async (req, res) => {
   try {
     const { amount, paymentMethod = "stripe", transactionId } = req.body;
 
@@ -1153,7 +1179,7 @@ app.post("/funding", authenticateToken, async (req, res) => {
 // ===== STRIPE PAYMENT ENDPOINTS =====
 
 // Create Stripe payment intent and process funding
-app.post("/funding/create-payment-intent", authenticateToken, async (req, res) => {
+app.post("/funding/create-payment-intent", authenticateToken, requireActiveUser, async (req, res) => {
   try {
     const { amount, paymentMethodId, donorName, donorEmail } = req.body;
 
