@@ -1181,14 +1181,24 @@ app.get("/funding/stats", authenticateToken, requireAdminOrVolunteer, async (req
 // Get published blogs (public)
 app.get("/public/blogs", async (req, res) => {
   try {
-    const { page = 1, limit = 10 } = req.query;
+    const { page = 1, limit = 10, search } = req.query;
     const pageNum = parseInt(page);
     const limitNum = parseInt(limit);
     const skip = (pageNum - 1) * limitNum;
 
-    const total = await blogsCollection.countDocuments({ status: "published" });
+    let query = { status: "published" };
+    
+    // Add search functionality
+    if (search) {
+      query.$or = [
+        { title: { $regex: search, $options: 'i' } },
+        { content: { $regex: search, $options: 'i' } }
+      ];
+    }
+
+    const total = await blogsCollection.countDocuments(query);
     const blogs = await blogsCollection
-      .find({ status: "published" })
+      .find(query)
       .sort({ createdAt: -1 })
       .skip(skip)
       .limit(limitNum)
@@ -1202,6 +1212,31 @@ app.get("/public/blogs", async (req, res) => {
     });
   } catch (error) {
     console.error("Get blogs error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// Get single published blog (public)
+app.get("/public/blogs/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({ message: "Invalid blog ID" });
+    }
+
+    const blog = await blogsCollection.findOne({ 
+      _id: new ObjectId(id), 
+      status: "published" 
+    });
+
+    if (!blog) {
+      return res.status(404).json({ message: "Blog not found or not published" });
+    }
+
+    res.json({ blog });
+  } catch (error) {
+    console.error("Get blog error:", error);
     res.status(500).json({ message: "Internal server error" });
   }
 });
