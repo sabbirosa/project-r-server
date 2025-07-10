@@ -314,15 +314,40 @@ let contactCollection;
 
 // Initialize additional collections
 async function initializeCollections() {
-  donationsCollection = db.collection("donations");
-  blogsCollection = db.collection("blogs");
-  fundingCollection = db.collection("funding");
-  contactCollection = db.collection("contacts");
+  try {
+    donationsCollection = db.collection("donations");
+    blogsCollection = db.collection("blogs");
+    fundingCollection = db.collection("funding");
+    contactCollection = db.collection("contacts");
+    
+    console.log("Database collections initialized successfully!");
+  } catch (error) {
+    console.error("Failed to initialize collections:", error);
+    throw error;
+  }
 }
 
 // Call after database connection
-connectToDatabase().then(() => {
-  initializeCollections();
+connectToDatabase().then(async () => {
+  await initializeCollections();
+  
+  // Start server only after database and collections are initialized
+  const server = app.listen(PORT || 8000, () => {
+    console.log(`Blood Donation App server is running on http://localhost:${PORT || 8000}`);
+  });
+
+  // Graceful shutdown
+  process.on('SIGINT', async () => {
+    console.log('Shutting down gracefully...');
+    await client.close();
+    server.close(() => {
+      console.log('Server closed.');
+      process.exit(0);
+    });
+  });
+}).catch(error => {
+  console.error('Failed to initialize server:', error);
+  process.exit(1);
 });
 
 // Authorization middleware for admin-only routes
@@ -883,6 +908,357 @@ app.get("/admin/dashboard/stats", authenticateToken, requireAdminOrVolunteer, as
     });
   } catch (error) {
     console.error("Get dashboard stats error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// ===== ANALYTICS ROUTES (ADMIN/VOLUNTEER) =====
+
+// Get general analytics data
+app.get("/admin/analytics", authenticateToken, requireAdminOrVolunteer, async (req, res) => {
+  try {
+    const { timeframe = 'monthly' } = req.query;
+    
+    // Get user statistics
+    const totalUsers = await usersCollection.countDocuments({ role: "donor", status: "active" });
+    const blockedUsers = await usersCollection.countDocuments({ status: "blocked" });
+    const adminUsers = await usersCollection.countDocuments({ role: "admin" });
+    const volunteerUsers = await usersCollection.countDocuments({ role: "volunteer" });
+    
+    // Get donation statistics
+    const totalRequests = await donationsCollection.countDocuments();
+    const pendingRequests = await donationsCollection.countDocuments({ donationStatus: "pending" });
+    const completedRequests = await donationsCollection.countDocuments({ donationStatus: "done" });
+    const inProgressRequests = await donationsCollection.countDocuments({ donationStatus: "inprogress" });
+    const canceledRequests = await donationsCollection.countDocuments({ donationStatus: "canceled" });
+    
+    // Get funding statistics
+    const fundingStats = await fundingCollection.aggregate([
+      { $match: { paymentStatus: "completed" } },
+      { 
+        $group: { 
+          _id: null, 
+          totalAmount: { $sum: "$amount" },
+          totalRecords: { $sum: 1 },
+          averageAmount: { $avg: "$amount" }
+        } 
+      }
+    ]).toArray();
+    
+    const funding = fundingStats.length > 0 ? fundingStats[0] : {
+      totalAmount: 0,
+      totalRecords: 0,
+      averageAmount: 0
+    };
+
+    // Get recent activity (last 30 days)
+    const thirtyDaysAgo = new Date();
+    thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
+    
+    const recentUsers = await usersCollection.countDocuments({
+      createdAt: { $gte: thirtyDaysAgo },
+      role: "donor",
+      status: "active"
+    });
+    
+    const recentRequests = await donationsCollection.countDocuments({
+      createdAt: { $gte: thirtyDaysAgo }
+    });
+    
+    const recentFunding = await fundingCollection.aggregate([
+      { 
+        $match: { 
+          createdAt: { $gte: thirtyDaysAgo },
+          paymentStatus: "completed" 
+        } 
+      },
+      { 
+        $group: { 
+          _id: null, 
+          amount: { $sum: "$amount" },
+          count: { $sum: 1 }
+        } 
+      }
+    ]).toArray();
+
+    res.json({
+      users: {
+        total: totalUsers,
+        blocked: blockedUsers,
+        admins: adminUsers,
+        volunteers: volunteerUsers,
+        recent: recentUsers
+      },
+      donations: {
+        total: totalRequests,
+        pending: pendingRequests,
+        completed: completedRequests,
+        inProgress: inProgressRequests,
+        canceled: canceledRequests,
+        recent: recentRequests
+      },
+      funding: {
+        totalAmount: funding.totalAmount,
+        totalRecords: funding.totalRecords,
+        averageAmount: funding.averageAmount,
+        recent: recentFunding.length > 0 ? recentFunding[0] : { amount: 0, count: 0 }
+      }
+    });
+  } catch (error) {
+    console.error("Get analytics error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// Get blood group distribution
+app.get("/admin/analytics/blood-groups", authenticateToken, requireAdminOrVolunteer, async (req, res) => {
+  try {
+    // Get actual blood group distribution from users
+    const bloodGroupStats = await usersCollection.aggregate([
+      { 
+        $match: { 
+          role: "donor", 
+          status: "active",
+          bloodGroup: { $exists: true, $ne: "" }
+        } 
+      },
+      {
+        $group: {
+          _id: "$bloodGroup",
+          count: { $sum: 1 }
+        }
+      },
+      {
+        $sort: { count: -1 }
+      }
+    ]).toArray();
+
+    // Calculate total users for percentage calculation
+    const totalUsers = bloodGroupStats.reduce((sum, group) => sum + group.count, 0);
+    
+    // Format data with percentages and colors
+    const bloodGroupColors = {
+      'O+': '#ef4444',
+      'A+': '#f97316', 
+      'B+': '#eab308',
+      'AB+': '#22c55e',
+      'O-': '#3b82f6',
+      'A-': '#8b5cf6',
+      'B-': '#ec4899',
+      'AB-': '#06b6d4'
+    };
+
+    const formattedData = bloodGroupStats.map(group => ({
+      name: group._id,
+      count: group.count,
+      percentage: totalUsers > 0 ? Math.round((group.count / totalUsers) * 100) : 0,
+      fill: bloodGroupColors[group._id] || '#6b7280'
+    }));
+
+    // Add missing blood groups with 0 count
+    const allBloodGroups = ['O+', 'A+', 'B+', 'AB+', 'O-', 'A-', 'B-', 'AB-'];
+    const existingGroups = formattedData.map(g => g.name);
+    
+    allBloodGroups.forEach(group => {
+      if (!existingGroups.includes(group)) {
+        formattedData.push({
+          name: group,
+          count: 0,
+          percentage: 0,
+          fill: bloodGroupColors[group]
+        });
+      }
+    });
+
+    // Sort by typical blood group order
+    const sortOrder = ['O+', 'A+', 'B+', 'AB+', 'O-', 'A-', 'B-', 'AB-'];
+    formattedData.sort((a, b) => sortOrder.indexOf(a.name) - sortOrder.indexOf(b.name));
+
+    res.json({
+      bloodGroups: formattedData,
+      totalUsers,
+      summary: {
+        mostCommon: formattedData.length > 0 ? formattedData[0] : null,
+        leastCommon: formattedData.filter(g => g.count > 0).slice(-1)[0] || null
+      }
+    });
+  } catch (error) {
+    console.error("Get blood group distribution error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// Get trend data over time
+app.get("/admin/analytics/trends", authenticateToken, requireAdminOrVolunteer, async (req, res) => {
+  try {
+    const { timeframe = 'daily' } = req.query;
+    
+    let dateFormat, groupStage, periods;
+    const currentDate = new Date();
+    
+    if (timeframe === 'daily') {
+      // Last 30 days
+      dateFormat = "%Y-%m-%d";
+      periods = 30;
+      groupStage = {
+        $group: {
+          _id: { $dateToString: { format: dateFormat, date: "$createdAt" } },
+          requests: { $sum: 1 },
+          completed: {
+            $sum: { $cond: [{ $eq: ["$donationStatus", "done"] }, 1, 0] }
+          },
+          pending: {
+            $sum: { $cond: [{ $eq: ["$donationStatus", "pending"] }, 1, 0] }
+          }
+        }
+      };
+    } else if (timeframe === 'weekly') {
+      // Last 12 weeks
+      dateFormat = "%Y-W%U";
+      periods = 12;
+      groupStage = {
+        $group: {
+          _id: { $dateToString: { format: dateFormat, date: "$createdAt" } },
+          requests: { $sum: 1 },
+          completed: {
+            $sum: { $cond: [{ $eq: ["$donationStatus", "done"] }, 1, 0] }
+          },
+          pending: {
+            $sum: { $cond: [{ $eq: ["$donationStatus", "pending"] }, 1, 0] }
+          }
+        }
+      };
+    } else {
+      // Last 6 months
+      dateFormat = "%Y-%m";
+      periods = 6;
+      groupStage = {
+        $group: {
+          _id: { $dateToString: { format: dateFormat, date: "$createdAt" } },
+          requests: { $sum: 1 },
+          completed: {
+            $sum: { $cond: [{ $eq: ["$donationStatus", "done"] }, 1, 0] }
+          },
+          pending: {
+            $sum: { $cond: [{ $eq: ["$donationStatus", "pending"] }, 1, 0] }
+          }
+        }
+      };
+    }
+
+    // Calculate date range
+    const endDate = new Date(currentDate);
+    const startDate = new Date(currentDate);
+    
+    if (timeframe === 'daily') {
+      startDate.setDate(startDate.getDate() - periods);
+    } else if (timeframe === 'weekly') {
+      startDate.setDate(startDate.getDate() - (periods * 7));
+    } else {
+      startDate.setMonth(startDate.getMonth() - periods);
+    }
+
+    // Get donation trends
+    const donationTrends = await donationsCollection.aggregate([
+      {
+        $match: {
+          createdAt: { $gte: startDate, $lte: endDate }
+        }
+      },
+      groupStage,
+      { $sort: { _id: 1 } }
+    ]).toArray();
+
+    // Get user registration trends
+    const userTrends = await usersCollection.aggregate([
+      {
+        $match: {
+          createdAt: { $gte: startDate, $lte: endDate },
+          role: "donor"
+        }
+      },
+      {
+        $group: {
+          _id: { $dateToString: { format: dateFormat, date: "$createdAt" } },
+          newUsers: { $sum: 1 }
+        }
+      },
+      { $sort: { _id: 1 } }
+    ]).toArray();
+
+    // Get funding trends
+    const fundingTrends = await fundingCollection.aggregate([
+      {
+        $match: {
+          createdAt: { $gte: startDate, $lte: endDate },
+          paymentStatus: "completed"
+        }
+      },
+      {
+        $group: {
+          _id: { $dateToString: { format: dateFormat, date: "$createdAt" } },
+          amount: { $sum: "$amount" },
+          count: { $sum: 1 }
+        }
+      },
+      { $sort: { _id: 1 } }
+    ]).toArray();
+
+    // Create a complete date range and merge data
+    const trendData = [];
+    const donationMap = new Map(donationTrends.map(item => [item._id, item]));
+    const userMap = new Map(userTrends.map(item => [item._id, item]));
+    const fundingMap = new Map(fundingTrends.map(item => [item._id, item]));
+
+    // Generate all periods and fill missing data
+    for (let i = periods - 1; i >= 0; i--) {
+      const date = new Date(currentDate);
+      let periodKey, displayName;
+      
+      if (timeframe === 'daily') {
+        date.setDate(date.getDate() - i);
+        periodKey = date.toISOString().split('T')[0];
+        displayName = date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+      } else if (timeframe === 'weekly') {
+        date.setDate(date.getDate() - (i * 7));
+        const year = date.getFullYear();
+        const week = Math.ceil((date.getDate() + new Date(year, 0, 1).getDay()) / 7);
+        periodKey = `${year}-W${week.toString().padStart(2, '0')}`;
+        displayName = `Week ${periods - i}`;
+      } else {
+        date.setMonth(date.getMonth() - i);
+        periodKey = `${date.getFullYear()}-${(date.getMonth() + 1).toString().padStart(2, '0')}`;
+        displayName = date.toLocaleDateString('en-US', { month: 'short' });
+      }
+
+      const donation = donationMap.get(periodKey) || { requests: 0, completed: 0, pending: 0 };
+      const user = userMap.get(periodKey) || { newUsers: 0 };
+      const funding = fundingMap.get(periodKey) || { amount: 0, count: 0 };
+
+      trendData.push({
+        period: displayName,
+        periodKey,
+        requests: donation.requests,
+        completed: donation.completed,
+        pending: donation.pending,
+        newUsers: user.newUsers,
+        fundingAmount: funding.amount,
+        fundingCount: funding.count
+      });
+    }
+
+    res.json({
+      timeframe,
+      data: trendData,
+      summary: {
+        totalRequests: trendData.reduce((sum, item) => sum + item.requests, 0),
+        totalCompleted: trendData.reduce((sum, item) => sum + item.completed, 0),
+        totalNewUsers: trendData.reduce((sum, item) => sum + item.newUsers, 0),
+        totalFunding: trendData.reduce((sum, item) => sum + item.fundingAmount, 0)
+      }
+    });
+  } catch (error) {
+    console.error("Get trend data error:", error);
     res.status(500).json({ message: "Internal server error" });
   }
 });
@@ -1677,19 +2053,4 @@ app.get("/public/stats", async (req, res) => {
     console.error("Get stats error:", error);
     res.status(500).json({ message: "Internal server error" });
   }
-});
-
-// Start server
-const server = app.listen(PORT || 8000, () => {
-  console.log(`Blood Donation App server is running on http://localhost:${PORT || 8000}`);
-});
-
-// Graceful shutdown
-process.on('SIGINT', async () => {
-  console.log('Shutting down gracefully...');
-  await client.close();
-  server.close(() => {
-    console.log('Server closed.');
-    process.exit(0);
-  });
 });
