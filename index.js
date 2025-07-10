@@ -307,12 +307,14 @@ app.get("/", (req, res) => {
 let donationsCollection;
 let blogsCollection;
 let fundingCollection;
+let contactCollection;
 
 // Initialize additional collections
 async function initializeCollections() {
   donationsCollection = db.collection("donations");
   blogsCollection = db.collection("blogs");
   fundingCollection = db.collection("funding");
+  contactCollection = db.collection("contacts");
 }
 
 // Call after database connection
@@ -811,6 +813,67 @@ app.get("/admin/dashboard/stats", authenticateToken, requireAdminOrVolunteer, as
   }
 });
 
+// ===== CONTACT MANAGEMENT ROUTES (ADMIN) =====
+
+// Get all contact messages (admin/volunteer)
+app.get("/admin/contacts", authenticateToken, requireAdminOrVolunteer, async (req, res) => {
+  try {
+    const { page = 1, limit = 10, status } = req.query;
+    const pageNum = parseInt(page);
+    const limitNum = parseInt(limit);
+    const skip = (pageNum - 1) * limitNum;
+
+    let query = {};
+    if (status) {
+      query.status = status;
+    }
+
+    const total = await contactCollection.countDocuments(query);
+    const contacts = await contactCollection
+      .find(query)
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limitNum)
+      .toArray();
+
+    res.json({
+      contacts,
+      total,
+      page: pageNum,
+      totalPages: Math.ceil(total / limitNum)
+    });
+  } catch (error) {
+    console.error("Get contacts error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// Update contact message status (admin/volunteer)
+app.patch("/admin/contacts/:id/status", authenticateToken, requireAdminOrVolunteer, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { status } = req.body;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({ message: "Invalid contact ID" });
+    }
+
+    if (!["new", "read", "replied"].includes(status)) {
+      return res.status(400).json({ message: "Invalid status" });
+    }
+
+    await contactCollection.updateOne(
+      { _id: new ObjectId(id) },
+      { $set: { status, updatedAt: new Date() } }
+    );
+
+    res.json({ message: "Contact status updated successfully" });
+  } catch (error) {
+    console.error("Update contact status error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
 // ===== BLOG MANAGEMENT ROUTES (ADMIN) =====
 
 // Get all blogs with filtering (admin/volunteer)
@@ -1174,6 +1237,31 @@ app.get("/public/donation-requests", async (req, res) => {
   }
 });
 
+// Get single donation request details (public)
+app.get("/public/donation-requests/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({ message: "Invalid request ID" });
+    }
+
+    const request = await donationsCollection.findOne(
+      { _id: new ObjectId(id), donationStatus: "pending" },
+      { projection: { requestMessage: 1, recipientName: 1, recipientDistrict: 1, recipientUpazila: 1, hospitalName: 1, fullAddress: 1, bloodGroup: 1, donationDate: 1, donationTime: 1, createdAt: 1 } }
+    );
+
+    if (!request) {
+      return res.status(404).json({ message: "Donation request not found or no longer available" });
+    }
+
+    res.json({ request });
+  } catch (error) {
+    console.error("Get public request details error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
 // Search donors (public)
 app.get("/public/search-donors", async (req, res) => {
   try {
@@ -1198,6 +1286,70 @@ app.get("/public/search-donors", async (req, res) => {
     res.json({ donors });
   } catch (error) {
     console.error("Search donors error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// Contact form submission (public)
+app.post("/public/contact", async (req, res) => {
+  try {
+    const { name, email, message } = req.body;
+
+    // Validate required fields
+    if (!name || !email || !message) {
+      return res.status(400).json({ 
+        message: "Name, email, and message are required" 
+      });
+    }
+
+    // Validate email format
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (!emailRegex.test(email)) {
+      return res.status(400).json({ 
+        message: "Please provide a valid email address" 
+      });
+    }
+
+    // Create contact message
+    const contactMessage = {
+      name: name.trim(),
+      email: email.trim().toLowerCase(),
+      message: message.trim(),
+      status: "new", // new, read, replied
+      createdAt: new Date(),
+      updatedAt: new Date()
+    };
+
+    const result = await contactCollection.insertOne(contactMessage);
+
+    res.status(201).json({
+      message: "Thank you for your message! We'll get back to you soon.",
+      contactId: result.insertedId
+    });
+  } catch (error) {
+    console.error("Contact form error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// Get public stats (for home page)
+app.get("/public/stats", async (req, res) => {
+  try {
+    const totalUsers = await usersCollection.countDocuments({ role: "donor", status: "active" });
+    const totalDonations = await donationsCollection.countDocuments({ donationStatus: "done" });
+    const pendingRequests = await donationsCollection.countDocuments({ donationStatus: "pending" });
+
+    // Calculate estimated lives saved (assuming 1 donation = 3 lives saved)
+    const livesSaved = totalDonations * 3;
+
+    res.json({
+      totalDonors: totalUsers,
+      totalDonations,
+      livesSaved,
+      pendingRequests
+    });
+  } catch (error) {
+    console.error("Get stats error:", error);
     res.status(500).json({ message: "Internal server error" });
   }
 });
