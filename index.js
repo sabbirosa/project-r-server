@@ -814,6 +814,11 @@ app.patch("/admin/users/:id/status", authenticateToken, requireAdmin, async (req
       return res.status(400).json({ message: "Invalid status" });
     }
 
+    // Prevent users from blocking themselves
+    if (id === req.user.userId && status === "blocked") {
+      return res.status(400).json({ message: "You cannot block yourself" });
+    }
+
     await usersCollection.updateOne(
       { _id: new ObjectId(id) },
       { $set: { status, updatedAt: new Date() } }
@@ -838,6 +843,11 @@ app.patch("/admin/users/:id/role", authenticateToken, requireAdmin, async (req, 
 
     if (!["donor", "volunteer", "admin"].includes(role)) {
       return res.status(400).json({ message: "Invalid role" });
+    }
+
+    // Prevent users from changing their own role
+    if (id === req.user.userId) {
+      return res.status(400).json({ message: "You cannot change your own role" });
     }
 
     await usersCollection.updateOne(
