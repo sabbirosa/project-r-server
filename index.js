@@ -7,7 +7,10 @@ const { MongoClient, ServerApiVersion, ObjectId } = require("mongodb");
 
 dotenv.config();
 
-const { PORT, MONGODB_URI, JWT_SECRET } = process.env;
+const { PORT, MONGODB_URI, JWT_SECRET, STRIPE_SECRET_KEY } = process.env;
+
+// Initialize Stripe
+const stripe = require('stripe')(STRIPE_SECRET_KEY);
 
 const client = new MongoClient(MONGODB_URI, {
   serverApi: {
@@ -794,13 +797,16 @@ app.patch("/admin/users/:id/role", authenticateToken, requireAdmin, async (req, 
 // Get dashboard stats (admin/volunteer)
 app.get("/admin/dashboard/stats", authenticateToken, requireAdminOrVolunteer, async (req, res) => {
   try {
-    const totalUsers = await usersCollection.countDocuments({ role: "donor" });
+    const totalUsers = await usersCollection.countDocuments({ role: "donor", status: "active" });
     const totalRequests = await donationsCollection.countDocuments();
-    const totalFunding = await fundingCollection.aggregate([
+    
+    // Get funding statistics (only completed payments)
+    const fundingStats = await fundingCollection.aggregate([
+      { $match: { paymentStatus: "completed" } },
       { $group: { _id: null, total: { $sum: "$amount" } } }
     ]).toArray();
 
-    const fundingAmount = totalFunding.length > 0 ? totalFunding[0].total : 0;
+    const fundingAmount = fundingStats.length > 0 ? fundingStats[0].total : 0;
 
     res.json({
       totalUsers,
@@ -1144,10 +1150,226 @@ app.post("/funding", authenticateToken, async (req, res) => {
   }
 });
 
-// Get funding statistics (admin/volunteer)
-app.get("/funding/stats", authenticateToken, requireAdminOrVolunteer, async (req, res) => {
+// ===== STRIPE PAYMENT ENDPOINTS =====
+
+// Create Stripe payment intent and process funding
+app.post("/funding/create-payment-intent", authenticateToken, async (req, res) => {
+  try {
+    const { amount, paymentMethodId, donorName, donorEmail } = req.body;
+
+    // Validate required fields
+    if (!amount || !paymentMethodId || !donorName || !donorEmail) {
+      return res.status(400).json({ 
+        message: "Amount, payment method ID, donor name, and email are required" 
+      });
+    }
+
+    // Validate amount
+    if (amount <= 0 || amount > 10000) {
+      return res.status(400).json({ 
+        message: "Amount must be between $1 and $10,000" 
+      });
+    }
+
+    // Check if Stripe is configured
+    if (!STRIPE_SECRET_KEY) {
+      return res.status(500).json({ 
+        message: "Payment processing is not configured on the server" 
+      });
+    }
+
+    // Convert amount to cents for Stripe
+    const amountInCents = Math.round(amount * 100);
+
+    try {
+      // Create payment intent with Stripe
+      const paymentIntent = await stripe.paymentIntents.create({
+        amount: amountInCents,
+        currency: 'usd',
+        payment_method: paymentMethodId,
+        confirm: true,
+        description: `Blood Donation Organization Funding - ${donorName}`,
+        metadata: {
+          donorName,
+          donorEmail,
+          userId: req.user.userId
+        },
+        return_url: 'https://your-website.com/funding' // TODO: Update with actual domain
+      });
+
+      // Check payment status
+      if (paymentIntent.status === 'succeeded') {
+        // Create funding record in database
+        const fundingRecord = {
+          userId: new ObjectId(req.user.userId),
+          donorName,
+          donorEmail,
+          amount: parseFloat(amount),
+          paymentMethod: "stripe",
+          paymentIntentId: paymentIntent.id,
+          transactionId: paymentIntent.id,
+          paymentStatus: "completed",
+          stripeData: {
+            paymentIntentId: paymentIntent.id,
+            paymentMethodId,
+            status: paymentIntent.status
+          },
+          createdAt: new Date(),
+          updatedAt: new Date()
+        };
+
+        const result = await fundingCollection.insertOne(fundingRecord);
+
+        res.status(201).json({
+          success: true,
+          message: "Payment successful! Thank you for your donation.",
+          funding: { ...fundingRecord, _id: result.insertedId },
+          paymentIntent: {
+            id: paymentIntent.id,
+            status: paymentIntent.status,
+            amount: paymentIntent.amount
+          }
+        });
+      } else {
+        // Handle other payment statuses
+        res.status(400).json({
+          success: false,
+          message: "Payment was not successful",
+          paymentIntent: {
+            id: paymentIntent.id,
+            status: paymentIntent.status
+          }
+        });
+      }
+
+    } catch (stripeError) {
+      console.error("Stripe error:", stripeError);
+      
+      // Handle specific Stripe errors
+      let errorMessage = "Payment failed. Please try again.";
+      
+      if (stripeError.type === 'StripeCardError') {
+        errorMessage = stripeError.message;
+      } else if (stripeError.type === 'StripeInvalidRequestError') {
+        errorMessage = "Invalid payment information.";
+      } else if (stripeError.type === 'StripeAPIError') {
+        errorMessage = "Payment service temporarily unavailable.";
+      }
+
+      res.status(400).json({
+        success: false,
+        type: stripeError.type,
+        message: errorMessage
+      });
+    }
+
+  } catch (error) {
+    console.error("Payment processing error:", error);
+    res.status(500).json({ 
+      message: "Internal server error during payment processing" 
+    });
+  }
+});
+
+// Get funding statistics (for all authenticated users)
+app.get("/funding/stats", authenticateToken, async (req, res) => {
+  try {
+    // Calculate total funding amount
+    const totalAmountResult = await fundingCollection.aggregate([
+      { 
+        $match: { paymentStatus: "completed" } 
+      },
+      { 
+        $group: { 
+          _id: null, 
+          totalAmount: { $sum: "$amount" },
+          totalDonors: { $sum: 1 }
+        } 
+      }
+    ]).toArray();
+
+    // Calculate unique donors
+    const uniqueDonorsResult = await fundingCollection.aggregate([
+      { 
+        $match: { paymentStatus: "completed" } 
+      },
+      {
+        $group: {
+          _id: "$donorEmail",
+          totalDonated: { $sum: "$amount" }
+        }
+      },
+      {
+        $group: {
+          _id: null,
+          uniqueDonors: { $sum: 1 },
+          totalAmount: { $sum: "$totalDonated" }
+        }
+      }
+    ]).toArray();
+
+    const stats = {
+      totalAmount: totalAmountResult.length > 0 ? totalAmountResult[0].totalAmount : 0,
+      totalDonors: uniqueDonorsResult.length > 0 ? uniqueDonorsResult[0].uniqueDonors : 0,
+      averageAmount: 0
+    };
+
+    // Calculate average donation
+    if (stats.totalDonors > 0) {
+      stats.averageAmount = stats.totalAmount / stats.totalDonors;
+    }
+
+    res.json(stats);
+  } catch (error) {
+    console.error("Get funding stats error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// Get funding records (for all authenticated users)
+app.get("/funding", authenticateToken, async (req, res) => {
+  try {
+    const { page = 1, limit = 10 } = req.query;
+    const pageNum = parseInt(page);
+    const limitNum = parseInt(limit);
+    const skip = (pageNum - 1) * limitNum;
+
+    // Only show completed payments
+    const query = { paymentStatus: "completed" };
+
+    const total = await fundingCollection.countDocuments(query);
+    const records = await fundingCollection
+      .find(query, {
+        projection: {
+          donorName: 1,
+          donorEmail: 1,
+          amount: 1,
+          paymentStatus: 1,
+          createdAt: 1
+        }
+      })
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limitNum)
+      .toArray();
+
+    res.json({
+      records,
+      total,
+      currentPage: pageNum,
+      totalPages: Math.ceil(total / limitNum)
+    });
+  } catch (error) {
+    console.error("Get funding records error:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// Get funding statistics for admin dashboard (admin/volunteer)
+app.get("/admin/funding/stats", authenticateToken, requireAdminOrVolunteer, async (req, res) => {
   try {
     const totalFunding = await fundingCollection.aggregate([
+      { $match: { paymentStatus: "completed" } },
       { $group: { _id: null, total: { $sum: "$amount" }, count: { $sum: 1 } } }
     ]).toArray();
 
@@ -1161,7 +1383,7 @@ app.get("/funding/stats", authenticateToken, requireAdminOrVolunteer, async (req
 
     // Get recent funding records
     const recentFunding = await fundingCollection
-      .find({})
+      .find({ paymentStatus: "completed" })
       .sort({ createdAt: -1 })
       .limit(5)
       .toArray();
@@ -1171,7 +1393,7 @@ app.get("/funding/stats", authenticateToken, requireAdminOrVolunteer, async (req
       recentFunding
     });
   } catch (error) {
-    console.error("Get funding stats error:", error);
+    console.error("Get admin funding stats error:", error);
     res.status(500).json({ message: "Internal server error" });
   }
 });
