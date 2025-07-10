@@ -724,6 +724,11 @@ app.post("/donations/:id/confirm", authenticateToken, requireActiveUser, async (
       return res.status(400).json({ message: "Request is not available for confirmation" });
     }
 
+    // Check if user is trying to donate to their own request
+    if (existingRequest.requesterId.toString() === req.user.userId) {
+      return res.status(400).json({ message: "You cannot donate to your own blood donation request" });
+    }
+
     // Get donor info from already fetched user data  
     const donor = req.userDoc;
 
