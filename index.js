@@ -1036,6 +1036,146 @@ app.get(
   }
 );
 
+// Get comprehensive dashboard analytics (admin/volunteer)
+app.get(
+  "/admin/dashboard/analytics",
+  authenticateToken,
+  requireAdminOrVolunteer,
+  async (req, res) => {
+    try {
+      // User statistics
+      const totalUsers = await usersCollection.countDocuments({
+        role: "donor",
+        status: "active",
+      });
+      const blockedUsers = await usersCollection.countDocuments({
+        status: "blocked",
+      });
+      const adminUsers = await usersCollection.countDocuments({
+        role: "admin",
+      });
+      const volunteerUsers = await usersCollection.countDocuments({
+        role: "volunteer",
+      });
+
+      // Donation statistics with more details
+      const donationStats = await donationsCollection
+        .aggregate([
+          {
+            $group: {
+              _id: null,
+              totalRequests: { $sum: 1 },
+              pendingRequests: {
+                $sum: { $cond: [{ $eq: ["$donationStatus", "pending"] }, 1, 0] }
+              },
+              inProgressRequests: {
+                $sum: { $cond: [{ $eq: ["$donationStatus", "inprogress"] }, 1, 0] }
+              },
+              completedRequests: {
+                $sum: { $cond: [{ $eq: ["$donationStatus", "done"] }, 1, 0] }
+              },
+              canceledRequests: {
+                $sum: { $cond: [{ $eq: ["$donationStatus", "canceled"] }, 1, 0] }
+              }
+            }
+          }
+        ])
+        .toArray();
+
+      const donations = donationStats.length > 0 ? donationStats[0] : {
+        totalRequests: 0,
+        pendingRequests: 0,
+        inProgressRequests: 0,
+        completedRequests: 0,
+        canceledRequests: 0
+      };
+
+      // Funding statistics with more details
+      const fundingStats = await fundingCollection
+        .aggregate([
+          { $match: { paymentStatus: "completed" } },
+          {
+            $group: {
+              _id: null,
+              totalAmount: { $sum: "$amount" },
+              totalRecords: { $sum: 1 },
+              averageAmount: { $avg: "$amount" },
+            },
+          },
+        ])
+        .toArray();
+
+      const funding = fundingStats.length > 0 ? fundingStats[0] : {
+        totalAmount: 0,
+        totalRecords: 0,
+        averageAmount: 0
+      };
+
+      // Recent activity (last 30 days)
+      const thirtyDaysAgo = new Date();
+      thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
+
+      const recentActivity = await Promise.all([
+        usersCollection.countDocuments({
+          createdAt: { $gte: thirtyDaysAgo },
+          role: "donor",
+          status: "active",
+        }),
+        donationsCollection.countDocuments({
+          createdAt: { $gte: thirtyDaysAgo },
+        }),
+        fundingCollection.aggregate([
+          {
+            $match: {
+              createdAt: { $gte: thirtyDaysAgo },
+              paymentStatus: "completed",
+            },
+          },
+          {
+            $group: {
+              _id: null,
+              amount: { $sum: "$amount" },
+              count: { $sum: 1 },
+            },
+          },
+        ]).toArray()
+      ]);
+
+      const [recentUsers, recentRequests, recentFundingArray] = recentActivity;
+      const recentFunding = recentFundingArray.length > 0 ? recentFundingArray[0] : { amount: 0, count: 0 };
+
+      res.json({
+        users: {
+          total: totalUsers,
+          blocked: blockedUsers,
+          admins: adminUsers,
+          volunteers: volunteerUsers,
+          recent: recentUsers,
+        },
+        donations: {
+          ...donations,
+          recent: recentRequests,
+        },
+        funding: {
+          ...funding,
+          recent: recentFunding,
+        },
+        summary: {
+          totalUsers,
+          totalRequests: donations.totalRequests,
+          totalFunding: funding.totalAmount,
+          successRate: donations.totalRequests > 0 
+            ? Math.round((donations.completedRequests / donations.totalRequests) * 100) 
+            : 0
+        }
+      });
+    } catch (error) {
+      console.error("Get dashboard analytics error:", error);
+      res.status(500).json({ message: "Internal server error" });
+    }
+  }
+);
+
 // ===== ANALYTICS ROUTES (ADMIN/VOLUNTEER) =====
 
 // Get general analytics data
