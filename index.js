@@ -3,11 +3,12 @@ const dotenv = require("dotenv");
 const cors = require("cors");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
+const cookieParser = require("cookie-parser");
 const { MongoClient, ServerApiVersion, ObjectId } = require("mongodb");
 
 dotenv.config();
 
-const { PORT, MONGODB_URI, JWT_SECRET, STRIPE_SECRET_KEY } = process.env;
+const { PORT, MONGODB_URI, JWT_SECRET, JWT_REFRESH_SECRET, STRIPE_SECRET_KEY, CLIENT_URL  } = process.env;
 
 // Initialize Stripe
 const stripe = require("stripe")(STRIPE_SECRET_KEY);
@@ -23,36 +24,151 @@ const client = new MongoClient(MONGODB_URI, {
 const app = express();
 
 // Middleware
-app.use(cors());
+app.use(cors({
+  origin: CLIENT_URL || ["http://localhost:5173", "http://localhost:5174"],
+  credentials: true,
+  methods: ["GET", "POST", "PUT", "DELETE", "PATCH"],
+  allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With"],
+}));
 app.use(express.json());
+app.use(cookieParser());
+
+// JWT Token Generation Functions
+const generateAccessToken = (user) => {
+  return jwt.sign(
+    {
+      userId: user._id,
+      email: user.email,
+      role: user.role,
+    },
+    JWT_SECRET,
+    { expiresIn: "15m" } // Short-lived access token
+  );
+};
+
+const generateRefreshToken = (user) => {
+  return jwt.sign(
+    {
+      userId: user._id,
+      email: user.email,
+      role: user.role,
+      type: "refresh",
+    },
+    JWT_REFRESH_SECRET,
+    { expiresIn: "7d" } // Long-lived refresh token
+  );
+};
 
 // JWT Authentication Middleware
-const authenticateToken = (req, res, next) => {
-  const authHeader = req.headers["authorization"];
-  const token = authHeader && authHeader.split(" ")[1];
+const authenticateToken = async (req, res, next) => {
+  try {
+    // Check for token in Authorization header first
+    const authHeader = req.headers["authorization"];
+    const token = authHeader && authHeader.split(" ")[1];
 
-  if (!token) {
-    return res.status(401).json({ message: "Access token required" });
-  }
+    // If no token in header, check cookies
+    const cookieToken = req.cookies?.accessToken;
 
-  jwt.verify(token, JWT_SECRET, (err, user) => {
-    if (err) {
-      return res.status(403).json({ message: "Invalid or expired token" });
+    const accessToken = token || cookieToken;
+
+    if (!accessToken) {
+      return res.status(401).json({ 
+        message: "Access token required",
+        code: "NO_TOKEN"
+      });
     }
-    req.user = user;
-    next();
+
+    jwt.verify(accessToken, JWT_SECRET, (err, user) => {
+      if (err) {
+        // Token is invalid or expired
+        return res.status(401).json({ 
+          message: "Invalid or expired token",
+          code: "TOKEN_EXPIRED"
+        });
+      }
+      req.user = user;
+      next();
+    });
+  } catch (error) {
+    console.error("Authentication error:", error);
+    return res.status(500).json({ 
+      message: "Authentication failed",
+      code: "AUTH_ERROR"
+    });
+  }
+};
+
+// Refresh Token Middleware
+const authenticateRefreshToken = async (req, res, next) => {
+  try {
+    const refreshToken = req.cookies?.refreshToken;
+
+    if (!refreshToken) {
+      return res.status(401).json({ 
+        message: "Refresh token required",
+        code: "NO_REFRESH_TOKEN"
+      });
+    }
+
+    jwt.verify(refreshToken, JWT_REFRESH_SECRET, (err, user) => {
+      if (err) {
+        return res.status(401).json({ 
+          message: "Invalid or expired refresh token",
+          code: "REFRESH_TOKEN_EXPIRED"
+        });
+      }
+      req.user = user;
+      next();
+    });
+  } catch (error) {
+    console.error("Refresh token authentication error:", error);
+    return res.status(500).json({ 
+      message: "Refresh authentication failed",
+      code: "REFRESH_AUTH_ERROR"
+    });
+  }
+};
+
+// Set secure cookies
+const setAuthCookies = (res, accessToken, refreshToken) => {
+  const isProduction = process.env.NODE_ENV === "production";
+  
+  // Set access token cookie (short-lived)
+  res.cookie("accessToken", accessToken, {
+    httpOnly: true,
+    secure: isProduction,
+    sameSite: isProduction ? "strict" : "lax",
+    maxAge: 15 * 60 * 1000, // 15 minutes
+    path: "/",
   });
+
+  // Set refresh token cookie (long-lived)
+  res.cookie("refreshToken", refreshToken, {
+    httpOnly: true,
+    secure: isProduction,
+    sameSite: isProduction ? "strict" : "lax",
+    maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
+    path: "/",
+  });
+};
+
+// Clear auth cookies
+const clearAuthCookies = (res) => {
+  res.clearCookie("accessToken", { path: "/" });
+  res.clearCookie("refreshToken", { path: "/" });
 };
 
 // Database connection
 let db;
 let usersCollection;
+let refreshTokensCollection;
 
 async function connectToDatabase() {
   try {
     await client.connect();
     db = client.db("project-r");
     usersCollection = db.collection("users");
+    refreshTokensCollection = db.collection("refreshTokens");
 
     console.log("Successfully connected to MongoDB!");
   } catch (error) {
@@ -108,16 +224,20 @@ app.post("/auth/register", async (req, res) => {
 
     const result = await usersCollection.insertOne(newUser);
 
-    // Generate JWT token
-    const token = jwt.sign(
-      {
-        userId: result.insertedId,
-        email,
-        role: newUser.role,
-      },
-      JWT_SECRET,
-      { expiresIn: "24h" }
-    );
+    // Generate tokens
+    const accessToken = generateAccessToken(newUser);
+    const refreshToken = generateRefreshToken(newUser);
+
+    // Store refresh token in database
+    await refreshTokensCollection.insertOne({
+      userId: result.insertedId,
+      refreshToken,
+      createdAt: new Date(),
+      expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000), // 7 days
+    });
+
+    // Set secure cookies
+    setAuthCookies(res, accessToken, refreshToken);
 
     // Return user data (without password) and token
     const userResponse = {
@@ -135,7 +255,7 @@ app.post("/auth/register", async (req, res) => {
     res.status(201).json({
       message: "User registered successfully",
       user: userResponse,
-      token,
+      token: accessToken, // For backward compatibility
     });
   } catch (error) {
     console.error("Registration error:", error);
@@ -180,16 +300,20 @@ app.post("/auth/login", async (req, res) => {
       });
     }
 
-    // Generate JWT token
-    const token = jwt.sign(
-      {
-        userId: user._id,
-        email: user.email,
-        role: user.role,
-      },
-      JWT_SECRET,
-      { expiresIn: "24h" }
-    );
+    // Generate tokens
+    const accessToken = generateAccessToken(user);
+    const refreshToken = generateRefreshToken(user);
+
+    // Store refresh token in database
+    await refreshTokensCollection.insertOne({
+      userId: user._id,
+      refreshToken,
+      createdAt: new Date(),
+      expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000), // 7 days
+    });
+
+    // Set secure cookies
+    setAuthCookies(res, accessToken, refreshToken);
 
     // Return user data (without password) and token
     const userResponse = {
@@ -207,12 +331,119 @@ app.post("/auth/login", async (req, res) => {
     res.json({
       message: "Login successful",
       user: userResponse,
-      token,
+      token: accessToken, // For backward compatibility
     });
   } catch (error) {
     console.error("Login error:", error);
     res.status(500).json({
       message: "Internal server error during login",
+    });
+  }
+});
+
+// Refresh Token
+app.post("/auth/refresh", authenticateRefreshToken, async (req, res) => {
+  try {
+    const refreshToken = req.cookies?.refreshToken;
+
+    // Verify refresh token exists in database
+    const storedToken = await refreshTokensCollection.findOne({
+      userId: new ObjectId(req.user.userId),
+      refreshToken,
+    });
+
+    if (!storedToken) {
+      clearAuthCookies(res);
+      return res.status(401).json({
+        message: "Invalid refresh token",
+        code: "INVALID_REFRESH_TOKEN"
+      });
+    }
+
+    // Check if refresh token is expired
+    if (new Date() > storedToken.expiresAt) {
+      await refreshTokensCollection.deleteOne({ _id: storedToken._id });
+      clearAuthCookies(res);
+      return res.status(401).json({
+        message: "Refresh token expired",
+        code: "REFRESH_TOKEN_EXPIRED"
+      });
+    }
+
+    // Get current user data
+    const user = await usersCollection.findOne(
+      { _id: new ObjectId(req.user.userId) },
+      { projection: { password: 0 } }
+    );
+
+    if (!user) {
+      clearAuthCookies(res);
+      return res.status(401).json({
+        message: "User not found",
+        code: "USER_NOT_FOUND"
+      });
+    }
+
+    // Check if user is still active
+    if (user.status === "blocked") {
+      await refreshTokensCollection.deleteOne({ _id: storedToken._id });
+      clearAuthCookies(res);
+      return res.status(403).json({
+        message: "Your account has been blocked. Please contact administrator.",
+        code: "ACCOUNT_BLOCKED"
+      });
+    }
+
+    // Generate new tokens
+    const newAccessToken = generateAccessToken(user);
+    const newRefreshToken = generateRefreshToken(user);
+
+    // Update refresh token in database
+    await refreshTokensCollection.updateOne(
+      { _id: storedToken._id },
+      {
+        $set: {
+          refreshToken: newRefreshToken,
+          updatedAt: new Date(),
+          expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000), // 7 days
+        },
+      }
+    );
+
+    // Set new secure cookies
+    setAuthCookies(res, newAccessToken, newRefreshToken);
+
+    res.json({
+      message: "Token refreshed successfully",
+      user,
+      token: newAccessToken, // For backward compatibility
+    });
+  } catch (error) {
+    console.error("Token refresh error:", error);
+    res.status(500).json({
+      message: "Internal server error during token refresh",
+    });
+  }
+});
+
+// Logout
+app.post("/auth/logout", authenticateToken, async (req, res) => {
+  try {
+    // Remove refresh token from database
+    await refreshTokensCollection.deleteMany({
+      userId: new ObjectId(req.user.userId),
+    });
+
+    // Clear cookies
+    clearAuthCookies(res);
+
+    res.json({
+      message: "Logged out successfully",
+    });
+  } catch (error) {
+    console.error("Logout error:", error);
+    res.status(500).json({
+      message: "Internal server error during logout",
     });
   }
 });
@@ -288,7 +519,7 @@ app.put("/auth/profile", authenticateToken, async (req, res) => {
   }
 });
 
-// Protected route example
+// Verify token endpoint
 app.get("/auth/verify", authenticateToken, (req, res) => {
   res.json({
     message: "Token is valid",
@@ -868,6 +1099,7 @@ app.get(
   requireAdminOrVolunteer,
   async (req, res) => {
     try {
+      console.log("I'm here")
       const totalRequests = await donationsCollection.countDocuments();
       const pendingRequests = await donationsCollection.countDocuments({
         donationStatus: "pending",
@@ -878,6 +1110,8 @@ app.get(
       const inProgressRequests = await donationsCollection.countDocuments({
         donationStatus: "inprogress",
       });
+
+      console.log(totalRequests, pendingRequests, completedRequests, inProgressRequests);
 
       res.json({
         totalRequests,
